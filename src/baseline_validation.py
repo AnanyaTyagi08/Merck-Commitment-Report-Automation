@@ -52,6 +52,7 @@ from src.transforms import (
 ID_COLUMN = "Commitment ID"
 DUE_DATE_COLUMN = "Working Due Date"
 STATE_COLUMN = "Commitment Lifecycle State"
+LOW_OVERLAP = 0.2  # a column sharing under 20% of its values is treated as "different"
 DEFAULT_OUTPUT_DIR = Path("resources/story3.1_validation")
 MAX_EXAMPLES = 15
 PLACEHOLDER_YEARS = {2098, 2099}
@@ -371,30 +372,53 @@ def compare_values(generated: ReportSheet, sample: ReportSheet, mapping: list) -
     )
     value_pairs = [(g, s, name) for g, s, name in mapping if (g, s) != id_pair]
 
-    def signature(row, side):
-        return tuple(normalize_value(row[pair[side]]) for pair in value_pairs)
+    def signature(row, side, pairs=value_pairs):
+        return tuple(normalize_value(row[pair[side]]) for pair in pairs)
 
-    gen_rows = Counter(signature(row, 0) for row in generated.rows)
-    sample_rows = Counter(signature(row, 1) for row in sample.rows)
-    state_position = next(
-        (i for i, (_, _, name) in enumerate(value_pairs) if name == STATE_COLUMN), None
-    )
-
-    def states(rows: Counter) -> dict:
-        if state_position is None:
+    def states(rows: Counter, pairs: list) -> dict:
+        position = next((i for i, pair in enumerate(pairs) if pair[2] == STATE_COLUMN), None)
+        if position is None:
             return {}
         counts = Counter()
         for row_signature, count in rows.items():
-            counts[str(row_signature[state_position])] += count
+            counts[str(row_signature[position])] += count
         return dict(counts.most_common())
 
+    # How many of each column's values show up in the other file. A column that
+    # shares almost nothing (for example a renumbered ID column) makes every
+    # row look different, so we also compare rows without those columns.
+    total = max(len(generated.rows), len(sample.rows)) or 1
+    column_overlap = {}
+    for g, s, name in value_pairs:
+        ours = Counter(normalize_value(row[g]) for row in generated.rows)
+        theirs = Counter(normalize_value(row[s]) for row in sample.rows)
+        column_overlap[name] = round(sum((ours & theirs).values()) / total, 2)
+    low_columns = [
+        name for name, share in column_overlap.items() if share < LOW_OVERLAP
+    ]
+    if len(low_columns) > len(value_pairs) / 2:
+        low_columns = []  # most columns differ, so the rows themselves are different
+
+    gen_rows = Counter(signature(row, 0) for row in generated.rows)
+    sample_rows = Counter(signature(row, 1) for row in sample.rows)
     result = {
         "compared_columns": len(value_pairs),
         "rows_identical_ignoring_id": sum((gen_rows & sample_rows).values()),
-        "states_only_in_generated": states(gen_rows - sample_rows),
-        "states_only_in_sample": states(sample_rows - gen_rows),
+        "column_overlap": dict(sorted(column_overlap.items(), key=lambda item: item[1])),
+        "columns_left_out": low_columns,
+        "states_only_in_generated": states(gen_rows - sample_rows, value_pairs),
+        "states_only_in_sample": states(sample_rows - gen_rows, value_pairs),
         "id_column_found": id_pair is not None,
     }
+
+    if low_columns:
+        kept = [pair for pair in value_pairs if pair[2] not in low_columns]
+        gen_kept = Counter(signature(row, 0, kept) for row in generated.rows)
+        sample_kept = Counter(signature(row, 1, kept) for row in sample.rows)
+        result["rows_identical_without_left_out"] = sum((gen_kept & sample_kept).values())
+        result["states_only_in_generated"] = states(gen_kept - sample_kept, kept)
+        result["states_only_in_sample"] = states(sample_kept - gen_kept, kept)
+
     if id_pair is None:
         return result
 
@@ -704,7 +728,29 @@ def compare_report(
         else:
             why = "There's no Commitment ID column, so whole rows were compared instead."
         notes = [why]
-        if not ok:
+        left_out = values["columns_left_out"]
+        summary = "Match" if ok else f"{same_rows} of {theirs} rows match"
+        if not ok and left_out:
+            relaxed = values["rows_identical_without_left_out"]
+            shares = join_words(
+                [f"{name} ({values['column_overlap'][name]:.0%})" for name in left_out]
+            )
+            notes.append(
+                f"{plural(same_rows, 'row')} {is_are(same_rows)} exactly the same. "
+                f"The {'column' if len(left_out) == 1 else 'columns'} {shares} "
+                f"{'has' if len(left_out) == 1 else 'have'} almost no values in common "
+                "between the two files (the % is how many values match), which makes "
+                "rows look different."
+            )
+            only_ours, only_sample = ours - relaxed, theirs - relaxed
+            notes.append(
+                f"Leaving {'that column' if len(left_out) == 1 else 'those columns'} out, "
+                f"{plural(relaxed, 'row')} {is_are(relaxed)} the same in both files, "
+                f"{only_ours} {is_are(only_ours)} only in ours, "
+                f"and {only_sample} {is_are(only_sample)} only in the sample."
+            )
+            summary += f" ({relaxed} without {join_words(left_out)})"
+        elif not ok:
             only_ours, only_sample = ours - same_rows, theirs - same_rows
             notes.append(
                 f"{plural(same_rows, 'row')} {is_are(same_rows)} the same in both files, "
@@ -719,11 +765,7 @@ def compare_report(
                         + join_words([f"{state} ({count})" for state, count in values[key].items()])
                         + "."
                     )
-        checks.append(check(
-            "Data", ok, same_rows, theirs,
-            "Match" if ok else f"{same_rows} of {theirs} rows match",
-            notes,
-        ))
+        checks.append(check("Data", ok, same_rows, theirs, summary, notes))
 
     # Frozen rows
     ok = (

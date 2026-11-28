@@ -283,3 +283,25 @@ def test_falls_back_to_whole_rows_when_ids_do_not_line_up(raw_export, tmp_path):
     assert "the IDs don't line up" in data["note"]
     assert report["values"]["states_only_in_generated"] == {"Ongoing": 1}
     assert report["values"]["states_only_in_sample"] == {"Submitted": 1}
+
+
+def test_names_a_column_that_breaks_every_row(raw_export, tmp_path):
+    """If one column is renumbered in the sample, say so and compare without it."""
+    built, _ = generate_reports(raw_export, REPORT_DATE, tmp_path / "ours")
+    wb = openpyxl.load_workbook(built["overdue"])
+    ws = wb.active
+    for row in range(2, ws.max_row + 1):
+        ws.cell(row, 1, f"SAMPLE-{row}")   # IDs don't line up
+        ws.cell(row, 8, f"MK-{row}")       # every value in this column differs
+    sample = tmp_path / "Sample Overdue-01Sep26.xlsx"
+    wb.save(sample)
+
+    results = run_validation(raw_export, {"overdue": sample}, tmp_path / "out")
+    values = results["reports"]["overdue"]["values"]
+    data = {c["check"]: c for c in results["reports"]["overdue"]["checks"]}["Data"]
+
+    assert values["rows_identical_ignoring_id"] == 0
+    assert values["columns_left_out"] == ["Metric Indicator"]
+    assert values["rows_identical_without_left_out"] == 5
+    assert data["summary"] == "0 of 5 rows match (5 without Metric Indicator)"
+    assert "Metric Indicator (0%)" in data["note"]
