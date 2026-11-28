@@ -106,9 +106,15 @@ def highlight_overdue_rows(
     ws: Worksheet,
     df: pd.DataFrame,
     header_row: int = 1,
+    today: pd.Timestamp | None = None,
 ) -> None:
-    """Apply red font to all cells in rows with an overdue Working Due Date."""
-    today = pd.Timestamp.today().normalize()
+    """Apply red font to all cells in rows with an overdue Working Due Date.
+
+    Pass today to judge "overdue" as of a report date instead of the current day.
+    """
+    if today is None:
+        today = pd.Timestamp.today()
+    today = pd.Timestamp(today).normalize()
     red_cells = []
 
     # Data starts immediately after the worksheet header.
